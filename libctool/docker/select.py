@@ -10,6 +10,7 @@ from ..core.output import (
     stdout_heading,
 )
 from .labels import normalize_docker_image_display_name
+from ..core.report import abort, can_prompt, diagnose
 from ..ui.selector import (
     _PROMPT_TOOLKIT_UNAVAILABLE,
     prompt_input,
@@ -124,8 +125,20 @@ def choose_libc_tool_docker_targets(targets, auto_yes=False):
     if not targets:
         return []
     if auto_yes:
-        log.warning(f"--yes 将批量销毁全部 {len(targets)} 个 Docker 资源。")
-        return list(targets)
+        raise ValueError('--yes 不能隐式授权批量销毁，请显式使用 --all -y')
+    if not can_prompt():
+        diagnose(
+            'TARGET_REQUIRED',
+            '需要选择要销毁的 Docker 资源，但当前不可交互',
+            severity='error',
+            suggestions=('--deploy-dir DIR', '--all -y'),
+        )
+        abort(
+            'TARGET_REQUIRED',
+            '需要选择要销毁的 Docker 资源，但当前不可交互',
+            status=2,
+            suggestions=('--deploy-dir DIR', '--all -y'),
+        )
     tui_selected = try_prompt_toolkit_selector(
         '批量选择 Docker 资源',
         '上下键移动，Space 勾选/取消，Enter 确认，q 取消。',
@@ -135,7 +148,7 @@ def choose_libc_tool_docker_targets(targets, auto_yes=False):
     )
     if tui_selected is not _PROMPT_TOOLKIT_UNAVAILABLE:
         if not tui_selected:
-            sys.exit(0)
+            abort('CANCELLED', '已取消销毁', status=130)
         log.info(f"已选择 {len(tui_selected)} 个 Docker 资源。")
         return tui_selected
     show_libc_tool_docker_targets(targets)
@@ -145,10 +158,9 @@ def choose_libc_tool_docker_targets(targets, auto_yes=False):
                 f"\n请选择要销毁的 Docker 资源 (可输入 0,2 或 1-3，输入 all 全选)，默认 0，输入 q 取消。"
             ).strip()
         except EOFError:
-            die("输入结束，已取消销毁。")
+            abort('CANCELLED', '输入结束，已取消销毁', status=2)
         if choice.lower() in {'q', 'quit', 'exit'}:
-            log.info("已取消销毁。")
-            sys.exit(0)
+            abort('CANCELLED', '已取消销毁', status=130)
         try:
             indices = parse_docker_target_selection(choice, len(targets))
         except ValueError:

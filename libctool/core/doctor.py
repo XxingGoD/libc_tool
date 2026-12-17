@@ -19,6 +19,29 @@ from .proc import (
     command_check,
     module_check,
 )
+from .report import set_data, current_report
+
+
+def native_core_check():
+    from .proc import find_rust_core_binary, run_native_core
+    core_path = find_rust_core_binary()
+    invocation = run_native_core(['--protocol-version'], '', timeout=2) if core_path else None
+    if core_path and invocation and invocation.ok and invocation.protocol == 1:
+        return {
+            'ok': True,
+            'path': core_path,
+            'mode': 'native',
+            'protocol': invocation.protocol,
+            'reason': None,
+        }
+    reason = invocation.reason if invocation else 'missing'
+    return {
+        'ok': False,
+        'path': core_path,
+        'mode': 'python',
+        'protocol': invocation.protocol if invocation else None,
+        'reason': reason or 'missing',
+    }
 
 
 def tcp_probe(host, port, timeout=3):
@@ -126,6 +149,22 @@ def run_doctor():
         'ok' if cache_dir else 'error',
         cache_dir or '无法创建可写缓存目录',
     )
+    native = native_core_check()
+    append_doctor_check(
+        checks,
+        'native_core',
+        'ok' if native['ok'] else 'warning',
+        native['path'] or f"纯 Python 回退 ({native['reason']})",
+        required=False,
+    )
+    report = current_report()
+    if report is not None:
+        report.set_core(
+            mode=native['mode'],
+            path=native['path'],
+            protocol=native['protocol'],
+            reasons=[] if native['ok'] else [native['reason']],
+        )
 
     network_checks = (
         ('network:launchpad', 'launchpad.net', 443, False),
@@ -165,9 +204,9 @@ def run_doctor():
         append_doctor_check(
             checks,
             name,
-            'ok' if ok else ('error' if required else 'warning'),
+            'ok' if ok else ('skipped' if offline else ('error' if required else 'warning')),
             detail,
-            required=required,
+            required=False if offline else required,
         )
 
     has_error = any(item['status'] == 'error' and item['required'] for item in checks)

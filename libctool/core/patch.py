@@ -270,72 +270,209 @@ def backup_managed_runtime_files(runtime_paths, runtime_dir, backup_dir):
         raise
     return backup_dir
 
-def restore_managed_runtime_files(manifest):
-    runtime_dir = os.path.abspath(manifest['source_runtime_dir'])
-    backup_dir = os.path.abspath(manifest['runtime_backup_dir'])
-    if runtime_dir == os.path.abspath(os.sep) or backup_dir != get_runtime_backup_dir(runtime_dir):
+def _runtime_restore_items(manifest):
+    """Validate managed runtime restore entries without touching the filesystem."""
+    runtime_dir = os.path.abspath(manifest.get('source_runtime_dir') or '')
+    backup_dir = os.path.abspath(manifest.get('runtime_backup_dir') or '')
+    if not runtime_dir or runtime_dir == os.path.abspath(os.sep):
+        raise RuntimeError("patch manifest 的运行库目录无效")
+    if not backup_dir or backup_dir != get_runtime_backup_dir(runtime_dir):
         raise RuntimeError("patch manifest 的运行库备份路径无效")
     if not os.path.isdir(backup_dir):
         raise RuntimeError(f"运行库备份目录不存在: {backup_dir}")
+    if os.path.islink(runtime_dir) or os.path.islink(backup_dir):
+        raise RuntimeError(f"运行库路径不能是符号链接: {runtime_dir}")
     restore_items = []
     for item in manifest.get('managed_files', []):
+        if not isinstance(item, dict):
+            raise RuntimeError("patch manifest 含非法运行库条目")
         relative = item.get('path')
         if not relative or os.path.isabs(relative) or '..' in relative.split('/'):
             raise RuntimeError(f"patch manifest 含非法运行库路径: {relative}")
+        relative_parts = relative.replace('\\', '/').split('/')
+        if any(part in ('', '.', '..') for part in relative_parts):
+            raise RuntimeError(f"patch manifest 含非法运行库路径: {relative}")
         target_path = os.path.abspath(os.path.join(runtime_dir, relative))
         backup_path = os.path.abspath(os.path.join(backup_dir, relative))
-        if os.path.commonpath([runtime_dir, target_path]) != runtime_dir:
-            raise RuntimeError(f"patch manifest 含越界运行库路径: {relative}")
-        if os.path.commonpath([backup_dir, backup_path]) != backup_dir:
-            raise RuntimeError(f"patch manifest 含越界备份路径: {relative}")
+        try:
+            if os.path.commonpath([runtime_dir, target_path]) != runtime_dir:
+                raise RuntimeError(f"patch manifest 含越界运行库路径: {relative}")
+            if os.path.commonpath([backup_dir, backup_path]) != backup_dir:
+                raise RuntimeError(f"patch manifest 含越界备份路径: {relative}")
+        except ValueError as exc:
+            raise RuntimeError(f"patch manifest 含越界运行库路径: {relative}") from exc
+        # Reject symlinks anywhere between the root and the final component.
+        for root, candidate in ((runtime_dir, target_path), (backup_dir, backup_path)):
+            partial = root
+            for part in relative_parts:
+                partial = os.path.join(partial, part)
+                if os.path.islink(partial):
+                    raise RuntimeError(f"运行库恢复路径不能经过符号链接: {partial}")
+            if os.path.lexists(candidate) and os.path.islink(candidate):
+                raise RuntimeError(f"运行库恢复路径不能是符号链接: {candidate}")
         if not os.path.isfile(backup_path):
             raise RuntimeError(f"运行库备份文件不存在: {backup_path}")
+        if os.path.islink(backup_path):
+            raise RuntimeError(f"运行库恢复路径不能是符号链接: {backup_path}")
+        before_sha256 = item.get('before_sha256')
+        if before_sha256 and sha256_of_file(backup_path) != before_sha256:
+            raise RuntimeError(f"运行库备份文件校验失败，拒绝恢复: {backup_path}")
         after_sha256 = item.get('after_sha256')
         if after_sha256 and os.path.isfile(target_path) and sha256_of_file(target_path) != after_sha256:
             raise RuntimeError(f"运行库文件已被外部修改，拒绝恢复: {target_path}")
         restore_items.append((backup_path, target_path))
+    return restore_items
+
+def restore_managed_runtime_files(manifest):
+    restore_items = _runtime_restore_items(manifest)
     for backup_path, target_path in restore_items:
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
         replace_file_atomically(backup_path, target_path)
 
+def _validate_restore_manifest(elf_path, manifest):
+    if not isinstance(manifest, dict):
+        raise RuntimeError("patch manifest 格式无效")
+    if manifest.get('schema_version') != PATCH_SCHEMA_VERSION:
+        raise RuntimeError("不支持的 patch manifest 版本")
+    declared_elf = manifest.get('elf_path')
+    if not isinstance(declared_elf, str) or not os.path.isabs(declared_elf):
+        raise RuntimeError("patch manifest 的 ELF 路径无效")
+    if os.path.abspath(declared_elf) != elf_path:
+        raise RuntimeError("patch manifest 与目标 ELF 不匹配")
+    original_sha256 = manifest.get('elf_original_sha256')
+    patched_sha256 = manifest.get('elf_patched_sha256')
+    if not isinstance(original_sha256, str) or len(original_sha256) != 64:
+        raise RuntimeError("patch manifest 的原始 ELF 哈希无效")
+    if not isinstance(patched_sha256, str) or len(patched_sha256) != 64:
+        raise RuntimeError("patch manifest 的 patched ELF 哈希无效")
+    if not is_elf_file(get_patch_backup_path(elf_path)):
+        raise RuntimeError("patch 备份 ELF 不是有效 ELF，拒绝恢复")
+
 def restore_patched_elf(elf_path):
+    if not isinstance(elf_path, str) or not elf_path or not os.path.isabs(elf_path):
+        raise RuntimeError("目标 ELF 路径必须是非空绝对路径")
     elf_path = os.path.abspath(elf_path)
     backup_path = get_patch_backup_path(elf_path)
-    if not os.path.exists(backup_path):
-        raise RuntimeError(f"patch backup not found: {backup_path}")
-    manifest = read_patch_manifest(elf_path)
-    if manifest:
-        if os.path.abspath(manifest.get('elf_path', '')) != elf_path:
-            raise RuntimeError("patch manifest 与目标 ELF 不匹配")
-        if sha256_of_file(backup_path) != manifest.get('elf_original_sha256'):
-            raise RuntimeError("patch 备份 ELF 校验失败，拒绝恢复")
-        if sha256_of_file(elf_path) != manifest.get('elf_patched_sha256'):
-            raise RuntimeError("当前 ELF 已被外部修改，拒绝覆盖")
-        if manifest.get('in_place_runtime'):
-            runtime_dir = os.path.abspath(manifest.get('source_runtime_dir', ''))
-            if not runtime_dir or runtime_dir == os.path.abspath(os.sep):
-                raise RuntimeError("patch manifest 的运行库目录无效")
-            restore_managed_runtime_files(manifest)
-        else:
-            source_runtime_dir = os.path.abspath(manifest.get('source_runtime_dir', ''))
-            isolated_runtime_dir = os.path.abspath(manifest.get('isolated_runtime_dir', ''))
-            if source_runtime_dir == os.path.abspath(os.sep):
-                raise RuntimeError("patch manifest 的源运行库目录无效")
-            expected_isolated = get_isolated_runtime_dir(source_runtime_dir)
-            if isolated_runtime_dir != expected_isolated or isolated_runtime_dir == source_runtime_dir:
-                raise RuntimeError("patch manifest 的隔离运行库路径无效")
-            if os.path.isdir(isolated_runtime_dir):
+    backup_exists = os.path.lexists(backup_path)
+    try:
+        target_stat = os.lstat(elf_path)
+        target_exists = True
+    except FileNotFoundError:
+        target_exists = False
+        target_stat = None
+    except OSError as exc:
+        raise RuntimeError(f"目标 ELF 状态无法确认，拒绝恢复: {exc}") from exc
+    if target_exists:
+        if os.path.islink(elf_path) or not os.path.isfile(elf_path):
+            raise RuntimeError(f"目标 ELF 不是普通文件，拒绝恢复: {elf_path}")
+        if not backup_exists:
+            raise RuntimeError(f"patch backup not found: {backup_path}")
+        if os.path.islink(backup_path) or not os.path.isfile(backup_path):
+            raise RuntimeError(f"patch 备份不是普通文件，拒绝恢复: {backup_path}")
+        manifest = read_patch_manifest(elf_path)
+        if manifest:
+            _validate_restore_manifest(elf_path, manifest)
+            if sha256_of_file(backup_path) != manifest.get('elf_original_sha256'):
+                raise RuntimeError("patch 备份 ELF 校验失败，拒绝恢复")
+            if sha256_of_file(elf_path) != manifest.get('elf_patched_sha256'):
+                raise RuntimeError("当前 ELF 已被外部修改，拒绝覆盖")
+            if manifest.get('in_place_runtime'):
+                restore_items = _runtime_restore_items(manifest)
+            else:
+                source_runtime_dir = os.path.abspath(manifest.get('source_runtime_dir') or '')
+                isolated_runtime_dir = os.path.abspath(manifest.get('isolated_runtime_dir') or '')
+                if not source_runtime_dir or source_runtime_dir == os.path.abspath(os.sep):
+                    raise RuntimeError("patch manifest 的源运行库目录无效")
+                if not isolated_runtime_dir:
+                    raise RuntimeError("patch manifest 的隔离运行库路径无效")
+                if os.path.islink(isolated_runtime_dir):
+                    raise RuntimeError("隔离运行库路径不能是符号链接")
+                if os.path.exists(isolated_runtime_dir) and not os.path.isdir(isolated_runtime_dir):
+                    raise RuntimeError("隔离运行库路径不是目录")
+                expected_isolated = get_isolated_runtime_dir(source_runtime_dir)
+                if isolated_runtime_dir != expected_isolated or isolated_runtime_dir == source_runtime_dir:
+                    raise RuntimeError("patch manifest 的隔离运行库路径无效")
                 expected_runtime_sha256 = manifest.get('patched_runtime_sha256')
-                if expected_runtime_sha256 and runtime_tree_fingerprint(isolated_runtime_dir) != expected_runtime_sha256:
-                    raise RuntimeError("隔离运行库已被外部修改，拒绝删除")
+                if os.path.isdir(isolated_runtime_dir):
+                    if not expected_runtime_sha256 or runtime_tree_fingerprint(isolated_runtime_dir) != expected_runtime_sha256:
+                        raise RuntimeError("隔离运行库已被外部修改，拒绝删除")
+                restore_items = []
+            replace_file_atomically(backup_path, elf_path)
+            if manifest.get('in_place_runtime'):
+                for backup_item, target_item in restore_items:
+                    os.makedirs(os.path.dirname(target_item), exist_ok=True)
+                    replace_file_atomically(backup_item, target_item)
+            elif os.path.isdir(isolated_runtime_dir):
                 shutil.rmtree(isolated_runtime_dir)
-        replace_file_atomically(backup_path, elf_path)
+            os.unlink(backup_path)
+            runtime_backup_dir = manifest.get('runtime_backup_dir')
+            if runtime_backup_dir and os.path.isdir(runtime_backup_dir):
+                shutil.rmtree(runtime_backup_dir)
+            os.unlink(get_patch_manifest_path(elf_path))
+            return elf_path
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=os.path.basename(elf_path) + '.restore.',
+            suffix='.tmp',
+            dir=os.path.dirname(elf_path),
+        )
+        os.close(fd)
+        try:
+            shutil.copy2(backup_path, tmp_path)
+            os.replace(tmp_path, elf_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
         os.unlink(backup_path)
-        runtime_backup_dir = manifest.get('runtime_backup_dir')
-        if runtime_backup_dir and os.path.isdir(runtime_backup_dir):
-            shutil.rmtree(runtime_backup_dir)
-        os.unlink(get_patch_manifest_path(elf_path))
         return elf_path
+
+    # Missing target: only a verifiable schema-2 manifest can authorize restore.
+    if not backup_exists:
+        raise RuntimeError(
+            "目标 ELF 已删除，缺少可验证的 patch manifest，拒绝恢复"
+        )
+    if os.path.islink(backup_path) or not os.path.isfile(backup_path):
+        raise RuntimeError(f"patch 备份不是普通文件，拒绝恢复: {backup_path}")
+    manifest_path = get_patch_manifest_path(elf_path)
+    if not os.path.isfile(manifest_path) or os.path.islink(manifest_path):
+        raise RuntimeError("目标 ELF 已删除，缺少可验证的 patch manifest，拒绝恢复")
+    manifest = read_patch_manifest(elf_path)
+    if not manifest:
+        raise RuntimeError("目标 ELF 已删除，缺少可验证的 patch manifest，拒绝恢复")
+    _validate_restore_manifest(elf_path, manifest)
+    backup_sha = sha256_of_file(backup_path)
+    if backup_sha != manifest.get('elf_original_sha256'):
+        raise RuntimeError("patch 备份 ELF 校验失败，拒绝恢复")
+    if manifest.get('in_place_runtime'):
+        restore_items = _runtime_restore_items(manifest)
+        isolated_runtime_dir = None
+    else:
+        source_runtime_dir = os.path.abspath(manifest.get('source_runtime_dir') or '')
+        isolated_runtime_dir = os.path.abspath(manifest.get('isolated_runtime_dir') or '')
+        if not source_runtime_dir or source_runtime_dir == os.path.abspath(os.sep):
+            raise RuntimeError("patch manifest 的源运行库目录无效")
+        if not isolated_runtime_dir:
+            raise RuntimeError("patch manifest 的隔离运行库路径无效")
+        if os.path.islink(source_runtime_dir):
+            raise RuntimeError("源运行库目录不能是符号链接")
+        if not os.path.isdir(source_runtime_dir):
+            raise RuntimeError(f"patch manifest 的源运行库目录不存在: {source_runtime_dir}")
+        if os.path.islink(isolated_runtime_dir):
+            raise RuntimeError("隔离运行库路径不能是符号链接")
+        expected_isolated = get_isolated_runtime_dir(source_runtime_dir)
+        if isolated_runtime_dir != expected_isolated or isolated_runtime_dir == source_runtime_dir:
+            raise RuntimeError("patch manifest 的隔离运行库路径无效")
+        if os.path.exists(isolated_runtime_dir):
+            if not os.path.isdir(isolated_runtime_dir):
+                raise RuntimeError("隔离运行库路径不是目录")
+            expected_runtime_sha256 = manifest.get('patched_runtime_sha256')
+            if not expected_runtime_sha256 or runtime_tree_fingerprint(isolated_runtime_dir) != expected_runtime_sha256:
+                raise RuntimeError("隔离运行库已被外部修改，拒绝删除")
+        else:
+            expected_runtime_sha256 = manifest.get('patched_runtime_sha256')
+            if expected_runtime_sha256 is not None and not isinstance(expected_runtime_sha256, str):
+                raise RuntimeError("patch manifest 的隔离运行库指纹无效")
+        restore_items = []
+    # Stage and publish the restored ELF without overwriting a racing target.
     fd, tmp_path = tempfile.mkstemp(
         prefix=os.path.basename(elf_path) + '.restore.',
         suffix='.tmp',
@@ -344,11 +481,29 @@ def restore_patched_elf(elf_path):
     os.close(fd)
     try:
         shutil.copy2(backup_path, tmp_path)
-        os.replace(tmp_path, elf_path)
+        if sha256_of_file(tmp_path) != manifest.get('elf_original_sha256'):
+            raise RuntimeError("恢复 ELF 暂存副本校验失败，拒绝发布")
+        os.link(tmp_path, elf_path)
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
-    os.unlink(backup_path)
+    # Cleanup happens only after the restored ELF was published.
+    try:
+        if manifest.get('in_place_runtime'):
+            for backup_item, target_item in restore_items:
+                os.makedirs(os.path.dirname(target_item), exist_ok=True)
+                replace_file_atomically(backup_item, target_item)
+        elif isolated_runtime_dir and os.path.isdir(isolated_runtime_dir):
+            shutil.rmtree(isolated_runtime_dir)
+        runtime_backup_dir = manifest.get('runtime_backup_dir')
+        if runtime_backup_dir and os.path.isdir(runtime_backup_dir):
+            shutil.rmtree(runtime_backup_dir)
+        os.unlink(backup_path)
+        os.unlink(manifest_path)
+    except OSError as exc:
+        raise RuntimeError(
+            f"目标 ELF 已恢复，但清理未完成: {exc}"
+        ) from exc
     return elf_path
 
 def build_patch_plan(elf_path, target_dir, mode='rpath', extra_needed=None):

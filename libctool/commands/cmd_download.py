@@ -22,6 +22,7 @@ from ..core.runtime import (
     get_download_target_dir,
     resolve_reference_elf_arg,
 )
+from ..core.report import effect, set_data
 from ..ui.args import (
     cli_auto_yes,
     ensure_pwntools_loaded,
@@ -29,6 +30,7 @@ from ..ui.args import (
     quiet_cli_progress,
     require_existing_elf,
     validate_candidate_limit,
+    validate_selection,
 )
 from ..ui.libc_select import choose_libc_candidate_for_elf
 
@@ -42,9 +44,11 @@ def _report_source_dir(source_dir):
 
 
 def run_download_command(args, parser):
+    validate_selection(args, parser)
     if args.src_dir and not args.src:
         # Point GDB at an existing tree; nothing to download.
         _report_source_dir(args.src_dir)
+        set_data(runtimeDir=None, libcPath=None, copiedFiles=[], sourceDir=os.path.abspath(args.src_dir))
         return
     ensure_pwntools_loaded()
     validate_candidate_limit(args, parser)
@@ -65,10 +69,10 @@ def run_download_command(args, parser):
             log.info("检测到 ELF 文件，开始查找匹配的 libc...")
         with quiet_cli_progress(quiet_yes):
             libc_candidate = choose_libc_candidate_for_elf(input_file, args)
-        if not libc_candidate:
-            return
         libc_path = libc_candidate.get('path')
     else:
+        if getattr(args, 'candidate_index', None) is not None:
+            parser.error('--candidate-index 只适用于需要自动匹配的 ELF 输入')
         libc_candidate = None
         libc_path = input_file
         reference_elf = reference_elf or resolve_reference_elf_arg(libc_path, None)
@@ -94,6 +98,8 @@ def run_download_command(args, parser):
         log.success(f"libc 已就绪: {stderr_path(prepared_dir)}")
 
     # Optional glibc source tree for source-level debugging.
+    set_data(runtimeDir=prepared_dir, libcPath=libc_path, copiedFiles=[], sourceDir=getattr(args, 'src_dir', None))
+    effect('dir_created', prepared_dir)
     if args.src or args.src_dir:
         source_dir = resolve_source_dir(
             reference_elf or input_file,

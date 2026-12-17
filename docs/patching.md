@@ -103,3 +103,16 @@ the interpreter for every ELF that uses it and leave no per-ELF record to roll b
 copy keeps each patch self-contained: one ELF, one manifest, one runtime copy. `--in-place-runtime`
 is available for the case where the directory must stay canonical, and it still writes a manifest so
 `restore` can verify and undo it.
+
+## Deleted-target restore
+
+If the patched target ELF was deleted, `restore` can still recover it only when a
+schema-2 manifest and a regular same-path `.bak` exist and the manifest's original
+SHA256 equals the backup. The patched SHA256 is recorded in the manifest but cannot be
+checked against a deleted target; the restore hashes the staged copy again before
+publishing it with a no-overwrite link. Missing manifest, mismatched paths, symlink
+or traversal entries, changed runtime hashes, or a mismatched isolated-runtime
+fingerprint are rejected without changing the backup, manifest, runtime, or target.
+Runtime files are preflighted before any write, and cleanup occurs only after the
+restored ELF has been published; a cleanup failure reports that the ELF was restored
+and preserves remaining evidence.

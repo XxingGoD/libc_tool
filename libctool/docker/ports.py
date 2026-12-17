@@ -8,6 +8,7 @@ from ..core.output import (
     die,
     stdout_heading,
 )
+from ..core.report import abort, can_prompt, diagnose
 from .cli import collect_libc_tool_docker_targets
 from ..ui.selector import (
     _PROMPT_TOOLKIT_UNAVAILABLE,
@@ -109,11 +110,25 @@ def choose_alternate_host_port(requested_port, port_role_label, auto_yes=False, 
         limit=512,
     )
     if not suggestions:
-        die(f"{port_role_label}未找到可用端口，请手动使用 --port/--gdb-port 指定。")
+        raise RuntimeError(f"{port_role_label}未找到可用端口，请手动使用 --port/--gdb-port 指定。")
 
     reason_text = occupied_reason or f"已被占用，建议改用其他宿主机端口"
     if auto_yes:
         return suggestions[0]
+    if not can_prompt():
+        flag = '--gdb-port N' if 'gdb' in str(port_role_label).lower() else '--port N'
+        diagnose(
+            'PORT_REQUIRED',
+            f"{port_role_label}{requested_port} 不可用（{reason_text}）",
+            severity='error',
+            suggestions=(flag,),
+        )
+        abort(
+            'PORT_REQUIRED',
+            f"{port_role_label}{requested_port} 不可用（{reason_text}）",
+            status=2,
+            suggestions=(flag,),
+        )
 
     tui_selected = try_prompt_toolkit_selector(
         f'选择{port_role_label}',
@@ -129,8 +144,7 @@ def choose_alternate_host_port(requested_port, port_role_label, auto_yes=False, 
     )
     if tui_selected is not _PROMPT_TOOLKIT_UNAVAILABLE:
         if tui_selected is None:
-            log.info("已取消启动。")
-            sys.exit(0)
+            abort('CANCELLED', '已取消启动', status=130)
         return int(tui_selected)
 
     sys.stdout.write(stdout_heading(f"{port_role_label}候选端口\n"))
@@ -145,13 +159,11 @@ def choose_alternate_host_port(requested_port, port_role_label, auto_yes=False, 
                 f"请输入新端口，回车使用 {suggestions[0]}，输入 q 取消。"
             ).strip()
         except EOFError:
-            log.info("已取消启动。")
-            sys.exit(1)
+            abort('CANCELLED', '输入结束，已取消启动', status=2)
         if not choice:
             return int(suggestions[0])
         if choice.lower() in {'q', 'quit', 'exit'}:
-            log.info("已取消启动。")
-            sys.exit(0)
+            abort('CANCELLED', '已取消启动', status=130)
         try:
             selected_port = int(choice)
         except ValueError:

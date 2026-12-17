@@ -77,6 +77,22 @@ python3 -m libctool docker \
     --generate-only \
     "$binary_path"
 
+json_dir="$workdir/deploy_json"
+python3 -m libctool docker \
+    --json \
+    --dir "$runtime_dir" \
+    --deploy-dir "$json_dir" \
+    --port "$((plain_port + 100))" \
+    --generate-only \
+    "$binary_path" >"$workdir/docker_json.out"
+python3 - <<'PYJSON' "$workdir/docker_json.out"
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload['schemaVersion'] == 1
+assert payload['kind'] == 'libc_tool.docker'
+assert payload['ok'] and payload['data']['generateOnly'] is True
+PYJSON
+
 for path in \
     "$plain_dir/Dockerfile" \
     "$plain_dir/docker-compose.yaml" \

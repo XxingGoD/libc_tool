@@ -315,7 +315,7 @@ class LibcToolTest(unittest.TestCase):
             }
 
         parser = libc_tool.build_cli_parser()
-        args = parser.parse_args(['docker', '--destroy', '-y'])
+        args = parser.parse_args(['docker', '--destroy', '--all', '-y'])
         with mock.patch.object(cmd_docker_module, 'collect_libc_tool_docker_targets', return_value=targets), \
                 mock.patch.object(cmd_docker_module, 'destroy_libc_tool_docker_target', side_effect=destroy_target) as destroy:
             with self.assertRaises(SystemExit) as exit_info:

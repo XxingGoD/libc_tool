@@ -47,6 +47,7 @@ Environment for the installed tool:
 EOF
 }
 
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 while [ $# -gt 0 ]; do
     case "$1" in
         --with-core) WITH_CORE=1 ;;
@@ -67,13 +68,23 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+fi
 
 DB_REPO="$(dirname "$DB_PATH")"
 
-log()  { printf '\033[1;34m[*]\033[0m %s\n' "$*"; }
-ok()   { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
-die()  { printf '\033[1;31m[-]\033[0m %s\n' "$*" >&2; exit 1; }
+stream_color() {
+    local fd="$1" code="$2" text="$3"
+    if [ -t "$fd" ] && [ "${TERM:-dumb}" != "dumb" ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '\033[%sm%s\033[0m' "$code" "$text"
+    else
+        printf '%s' "$text"
+    fi
+}
+
+log()  { printf '%s %s\n' "$(stream_color 1 '1;34' '[*]')" "$*"; }
+ok()   { printf '%s %s\n' "$(stream_color 1 '1;32' '[+]')" "$*"; }
+warn() { printf '%s %s\n' "$(stream_color 2 '1;33' '[!]')" "$*"; }
+die()  { printf '%s %s\n' "$(stream_color 2 '1;31' '[-]')" "$*" >&2; exit 1; }
 
 ASSUME_ROOT=0
 if [ "$(id -u)" -eq 0 ]; then
@@ -109,24 +120,73 @@ PROGRESS_WIDTH=24
 
 # Build the bar for one sample. Echoes the text; the caller decides how to
 # place it (carriage return on a terminal, newline otherwise).
+progress_tty() {
+    [ -t 2 ] || return 1
+    [ "${TERM:-dumb}" != "dumb" ] || return 1
+    [ -z "${NO_COLOR:-}" ] || return 1
+}
+
+progress_color() {
+    local status="$1" text="$2"
+    if ! progress_tty; then
+        printf '%s' "$text"
+        return
+    fi
+    case "$status" in
+        running) printf '\033[36m%s\033[0m' "$text" ;;
+        ok) printf '\033[32m%s\033[0m' "$text" ;;
+        failed) printf '\033[31m%s\033[0m' "$text" ;;
+        *) printf '%s' "$text" ;;
+    esac
+}
+
 progress_text() {
-    # $1 done, $2 total (0 = unknown), $3 label, $4 seconds
-    local done="$1" total="$2" label="$3" seconds="$4"
-    local -i filled percent phase span
-    local bar
+    # $1 done, $2 total (0 = unknown), $3 label, $4 seconds, $5 status
+    local done="$1" total="$2" label="$3" seconds="$4" status="${5:-running}"
+    local -i filled percent phase span cols width label_width
+    local bar status_text
+    case "$status" in
+        ok) status_text="OK" ;;
+        failed) status_text="FAIL" ;;
+        *) status="running"; status_text="RUN" ;;
+    esac
+    cols="${COLUMNS:-}"
+    if [ -z "$cols" ] && [ -t 2 ]; then
+        cols="$(tput cols 2>/dev/null || true)"
+    fi
+    case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+    [ "$cols" -lt 1 ] && cols=80
+    width="$PROGRESS_WIDTH"
+    [ "$width" -lt 8 ] && width=8
     if [ "$total" -gt 0 ]; then
         [ "$done" -gt "$total" ] && done="$total"
         percent=$(( done * 100 / total ))
-        filled=$(( done * PROGRESS_WIDTH / total ))
-        bar="$(printf '%*s' "$filled" '' | tr ' ' '=')$(printf '%*s' $(( PROGRESS_WIDTH - filled )) '')"
-        printf '[%s] %d/%d %3d%% %s %ss' "$bar" "$done" "$total" "$percent" "$label" "$seconds"
+        if [ "$cols" -lt 48 ]; then
+            printf '%s %s %d/%d' "$status_text" "$label" "$done" "$total"
+            return
+        fi
+        label_width=$(( cols - 42 ))
+        [ "$label_width" -gt 28 ] && label_width=28
+        [ "$label_width" -lt 8 ] && label_width=8
+        [ "${#label}" -gt "$label_width" ] && label="${label:0:$((label_width-3))}..."
+        filled=$(( done * width / total ))
+        [ "$filled" -gt "$width" ] && filled="$width"
+        [ "$filled" -lt 0 ] && filled=0
+        bar="$(printf '%*s' "$filled" '' | tr ' ' '=')$(printf '%*s' $(( width - filled )) '')"
+        status_text="$(progress_color "$status" "$status_text")"
+        printf '%s %s [%s] %d/%d %3d%% %ss' "$status_text" "$label" "$bar" "$done" "$total" "$percent" "$seconds"
     else
         # Unknown total: a six-cell block sweeps across the bar.
-        span=$(( PROGRESS_WIDTH - 6 ))
+        span=$(( width - 6 ))
         phase=$(( (seconds * 3 + done) % (span * 2) ))
         [ "$phase" -gt "$span" ] && phase=$(( span * 2 - phase ))
         bar="$(printf '%*s' "$phase" '')======$(printf '%*s' $(( span - phase )) '')"
-        printf '[%s] %d %s %ss' "$bar" "$done" "$label" "$seconds"
+        if [ "$cols" -lt 48 ]; then
+            printf '%s %s %d' "$status_text" "$label" "$done"
+            return
+        fi
+        status_text="$(progress_color "$status" "$status_text")"
+        printf '%s %s [%s] %d %ss' "$status_text" "$label" "$bar" "$done" "$seconds"
     fi
 }
 
@@ -170,38 +230,44 @@ run_with_progress() {
     [ -t 2 ] && tty=1
     local start=$SECONDS non_tty_last=-10 done total
     local last_done=-1
+    local rc=0
 
     "$@" >>"$log" 2>&1 &
     local pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         read -r done total <<<"$(progress_scan "$log" "$mode" "$count_re" "$hint")"
         if [ "$tty" = 1 ]; then
-            printf '\r%s' "$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))")"
+            printf '\r%s' "$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))" running)" >&2
         else
             # No carriage returns in a log file: emit a line every few seconds
             # or when the count moves, whichever comes later.
             if [ "$done" != "$last_done" ] && [ $(( SECONDS - non_tty_last )) -ge 5 ]; then
-                printf '  %s\n' "$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))")"
+                printf '  %s\n' "$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))" running)" >&2
                 non_tty_last=$SECONDS
                 last_done=$done
             fi
         fi
         sleep 0.3
     done
-    wait "$pid"
-    local rc=$?
+    wait "$pid" || rc=$?
 
     read -r done total <<<"$(progress_scan "$log" "$mode" "$count_re" "$hint")"
-    [ "$rc" -eq 0 ] && [ "$total" -gt 0 ] && done="$total"
+    local status="failed"
+    if [ "$rc" -eq 0 ] && [ "$total" -gt 0 ]; then
+        done="$total"
+        status="ok"
+    elif [ "$rc" -eq 0 ]; then
+        status="ok"
+    fi
     local final
-    final="$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))")"
+    final="$(progress_text "$done" "$total" "$label" "$(( SECONDS - start ))" "$status")"
     if [ "$tty" = 1 ]; then
-        printf '\r%s\n' "$final"
-    elif [ "$done" != "$last_done" ]; then
+        printf '\r%s\n' "$final" >&2
+    elif [ "$done" != "$last_done" ] || [ "$rc" -ne 0 ]; then
         # In a log file the elapsed seconds change on every poll, so compare
         # the counter instead: if the last printed line already showed this
         # count, printing again only adds noise.
-        printf '  %s\n' "$final"
+        printf '  %s\n' "$final" >&2
     fi
 
     if [ "$rc" -ne 0 ]; then
@@ -521,16 +587,18 @@ summary() {
 EOF
 }
 
-detect_pm
-install_system_deps
-ensure_python
-create_venv
-install_package
-install_libc_database
-if [ "$WITH_CORE" = 1 ]; then
-    install_core
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    detect_pm
+    install_system_deps
+    ensure_python
+    create_venv
+    install_package
+    install_libc_database
+    if [ "$WITH_CORE" = 1 ]; then
+        install_core
+    fi
+    link_entry_point
+    verify
+    rebuild_index
+    summary
 fi
-link_entry_point
-verify
-rebuild_index
-summary

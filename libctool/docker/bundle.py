@@ -533,8 +533,6 @@ def prepare_runtime_dir_for_docker(args, parser, target_elf, extra_needed, extra
                 "当前仍按 ELF 自动推断选择索引候选，如需使用本地版本请加 --prefer-local"
             )
         libc_candidate = choose_libc_candidate_for_elf(target_elf, args)
-        if not libc_candidate:
-            sys.exit(1)
         libc_path = libc_candidate.get('path')
 
     output_dir = os.path.abspath(args.output_dir) if args.output_dir else get_download_target_dir(

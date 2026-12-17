@@ -27,11 +27,26 @@ echo "ok: --help"
 step "doctor (offline)"
 # The network probes are 8 hosts x up to 20s; the matrix tests the local
 # toolchain, so skip them explicitly rather than waiting on the sandbox DNS.
-LIBC_TOOL_DOCTOR_OFFLINE=1 "$TOOL" doctor 2>&1 | tail -n 12 || true
+LIBC_TOOL_DOCTOR_OFFLINE=1 "$TOOL" doctor --json > /tmp/doctor.json || true
+python3 - <<'PYJSON'
+import json
+payload = json.load(open('/tmp/doctor.json'))
+assert payload['schemaVersion'] == 1 and payload['kind'] == 'libc_tool.doctor'
+network = [item for item in payload['data']['checks'] if item['name'].startswith('network:')]
+assert network and all(item['status'] == 'skipped' and not item['required'] for item in network)
+PYJSON
 
 step "core status"
 CORE_OUT="$("$TOOL" core-info 2>&1 || true)"
 printf '%s\n' "$CORE_OUT"
+"$TOOL" core-info --json > /tmp/core.json
+python3 - <<'PYJSON'
+import json
+payload = json.load(open('/tmp/core.json'))
+assert payload['schemaVersion'] == 1 and payload['kind'] == 'libc_tool.core-info'
+assert payload['tool']['core']['mode'] in ('native', 'python')
+assert 'protocol' in payload['tool']['core']
+PYJSON
 if [ "$EXPECT_CORE" = "1" ]; then
     printf '%s' "$CORE_OUT" | grep -q '原生 core' || fail "expected the native core, got none"
     echo "ok: native core active"

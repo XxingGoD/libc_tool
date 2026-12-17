@@ -16,6 +16,53 @@ import subprocess
 import sys
 import urllib.request
 
+
+def _progress_color_enabled(stream):
+    if os.environ.get('NO_COLOR') is not None:
+        return False
+    if str(os.environ.get('TERM', '')).lower() == 'dumb':
+        return False
+    try:
+        return bool(stream.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _display_width(stream):
+    try:
+        columns = stream.get_fileno() and os.get_terminal_size(stream.fileno()).columns
+    except Exception:  # noqa: BLE001
+        columns = None
+    if not columns:
+        columns = int(os.environ.get('COLUMNS') or 80)
+    return max(1, int(columns or 80))
+
+
+def _fit_progress_text(done, total, label, width, status='running', elapsed=None, color_enabled=False):
+    """Build a terminal-width-aware progress line while preserving render_bar."""
+    code = {'running': '\033[36m', 'ok': '\033[32m', 'failed': '\033[31m'}.get(status)
+    word = {'running': 'RUN', 'ok': 'OK', 'failed': 'FAIL'}.get(status, 'RUN')
+    if not color_enabled:
+        code = None
+    if width < 48:
+        line = f'{word} {label} {int(done)}'
+        if total is not None and total > 0:
+            line += f'/{int(total)}'
+        return line[:max(0, width - 1)]
+    label_text = str(label or '')
+    max_label = max(8, min(28, width - 42))
+    if len(label_text) > max_label:
+        label_text = label_text[:max(3, max_label - 3)] + '...'
+    bar_width = 28 if width >= 80 else max(8, min(20, width - 48))
+    prefix = f'{word} {label_text} ' if label_text else f'{word} '
+    plain = prefix + render_bar(done, total, '', width=bar_width).lstrip()
+    if elapsed is not None:
+        plain += f' {int(elapsed)}s'
+    plain = plain[:max(0, width - 1)]
+    if code:
+        return f'{code}{plain}\033[0m'
+    return plain
+
 DB_REPO_URL = 'https://github.com/niklasb/libc-database.git'
 DEFAULT_GH_PROXY = 'https://gh-proxy.com/'
 
@@ -274,14 +321,30 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
     if progress and stream is None:
         progress = False
     use_tty = progress and _is_tty(stream)
+    color_enabled = use_tty and _progress_color_enabled(stream)
+    display_width = _display_width(stream) if use_tty else 100
+    last_width = 0
 
     done = 0
     last_label = ''
     last_emitted = None
     last_percentage = None
 
+    def _line(frame_done, status):
+        text_value = _fit_progress_text(
+            frame_done,
+            0 if total is None else total,
+            last_label,
+            display_width,
+            status=status,
+            color_enabled=color_enabled,
+        )
+        if not color_enabled:
+            return text_value
+        return text_value
+
     def emit(force=False):
-        nonlocal last_emitted, last_percentage
+        nonlocal last_emitted, last_percentage, last_width
         if not progress:
             return
         if total is not None and total > 0:
@@ -289,7 +352,10 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
         else:
             percentage = None
         if use_tty:
-            stream.write('\r' + render_bar(done, 0 if total is None else total, last_label))
+            text_value = _line(done, 'running')
+            padded = max(last_width - len(text_value), 0)
+            stream.write('\r' + text_value + (' ' * padded))
+            last_width = len(text_value)
             stream.flush()
             last_emitted = done
             last_percentage = percentage
@@ -300,19 +366,23 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
                 due = due or (percentage - last_percentage) >= 10
             if not due:
                 return
-        stream.write(render_bar(done, 0 if total is None else total, last_label) + '\n')
+        stream.write(_line(done, 'running') + '\n')
         stream.flush()
         last_emitted = done
         last_percentage = percentage
 
-    def finish(final_done):
+    def finish(final_done, status='ok'):
+        nonlocal last_width
         if not progress:
             return
         if use_tty:
-            stream.write('\r' + render_bar(final_done, 0 if total is None else total, last_label) + '\n')
+            text_value = _line(final_done, status)
+            padded = max(last_width - len(text_value), 0)
+            stream.write('\r' + text_value + (' ' * padded) + '\n')
+            last_width = 0
             stream.flush()
         else:
-            stream.write(render_bar(final_done, 0 if total is None else total, last_label) + '\n')
+            stream.write(_line(final_done, status) + '\n')
             stream.flush()
 
     emit(force=True)
@@ -334,7 +404,7 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
                 log.write('failed to start %s: %s\n' % (' '.join(command), exc))
         except OSError:
             pass
-        finish(0)
+        finish(done, 'failed')
         return {
             'ok': False,
             'reason': 'spawn failed',
@@ -345,6 +415,7 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
             'log': log_path,
         }
 
+    read_failed = False
     try:
         with open(log_path, 'w', encoding='utf-8', errors='replace') as log:
             if process.stdout is not None:
@@ -357,6 +428,7 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
                         emit()
         returncode = process.wait()
     except Exception as exc:  # noqa: BLE001 - never raise on child failure
+        read_failed = True
         try:
             with open(log_path, 'a', encoding='utf-8', errors='replace') as log:
                 log.write('error while reading %s: %s\n' % (' '.join(command), exc))
@@ -367,11 +439,16 @@ def sync_repo(repo_dir, categories=('ubuntu',), proxy=DEFAULT_GH_PROXY,
         except Exception:  # noqa: BLE001
             returncode = 1
 
-    final_done = total if total is not None else done
-    finish(final_done)
+    if returncode == 0 and not read_failed:
+        final_done = total if total is not None else done
+        status = 'ok'
+    else:
+        final_done = done
+        status = 'failed'
+    finish(final_done, status)
 
     return {
-        'ok': returncode == 0,
+        'ok': returncode == 0 and not read_failed,
         'returncode': returncode,
         'total': total,
         'done': done,

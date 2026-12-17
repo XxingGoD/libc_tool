@@ -27,10 +27,10 @@ entry forms (`libc-tool <cmd>`, `python3 -m libctool <cmd>`, `./bin/libc_tool <c
 converge on `cli.main()`.
 
 `cli.py` fixes the command set (`find`, `download`, `patch`, `docker`, `restore`,
-`doctor`, `rebuild-index`, `clear-cache`, `core-info`), expands the aliases in
+`doctor`, `rebuild-index`, `clear-cache`, `core-info`, `capabilities`), expands the aliases in
 `supported_cli_command_aliases()`, and accepts any unambiguous command prefix.
 `build_cli_parser()` attaches `command_func=run_*_command` to each subparser, and
-`main()` calls it with `(args, parser)`.
+`main()` calls it with `(args, parser)`. `capabilities` is derived from the live parser and aliases rather than a separate hard-coded table.
 
 ## Layering
 
@@ -127,6 +127,22 @@ state the profile, so `find_rust_core_binary()` ranks candidates by reading
 `result.json`. Building the index for a 686-libc database took 0.38 s with the
 release build and 46.8 s with the dev profile (`-O0`) on a 14-core machine, about
 60x slower. The lookup ranking exists to avoid silently picking that dev binary.
+
+## Reporting, isolation, and native probing
+
+`libctool/core/report.py` owns a per-invocation ContextVar report with command data,
+effects, diagnostics, and tool/core metadata. `machine_streams()` isolates machine
+output by redirecting fd 1 to stderr (and stdin to `/dev/null` for agent sessions)
+while the final envelope is emitted through the preserved stdout descriptor. Human
+mode keeps ordinary logs and formatting.
+
+`run_native_core()` performs a `--protocol-version` handshake before every first use
+of a core path and reports structured `CoreInvocation` results. Reasons are limited to
+`missing`, `protocol_unavailable`, `spawn_failed`, `timeout`, `nonzero`, and
+`invalid_output`; failures record a `CORE_FALLBACK` warning and continue with the
+pure-Python path. `core-info` and `doctor` expose `mode`, `path`, `profile`, `protocol`,
+and fallback `reasons`. `--protocol-version` prints exactly
+`{"kind":"libc_tool_core.protocol","schemaVersion":1}` and exits 0.
 
 ## Fallback semantics
 

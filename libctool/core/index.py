@@ -31,8 +31,10 @@ from .paths import (
 )
 from .proc import (
     find_rust_core_binary,
+    run_native_core,
     run_rust_core,
 )
+from .report import diagnose, effect, set_data
 from .repo import (
     build_repository_metadata_from_package_url,
     enrich_index_cache_metadata,
@@ -167,6 +169,30 @@ def index_build_worker_count(total):
     cpu_count = os.cpu_count() or 4
     return max(1, min(total, INDEX_BUILD_MAX_WORKERS, cpu_count))
 
+def _write_index_cache(cache_path, index):
+    temp_path = None
+    try:
+        import tempfile
+        cache_dir = os.path.dirname(os.path.abspath(cache_path)) or '.'
+        os.makedirs(cache_dir, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=os.path.basename(cache_path) + '.', suffix='.tmp', dir=cache_dir)
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(index, handle)
+        os.replace(temp_path, cache_path)
+        temp_path = None
+    except OSError as exc:
+        log.warning(f"索引缓存写入失败，将使用内存索引继续: {exc}")
+        diagnose('INDEX_CACHE_WRITE_FAILED', f"索引缓存写入失败: {exc}", severity='warning')
+        return False
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+    return True
+
+
 def build_index_cache_with_rust(db_path=None, cache_path=None, emit=None):
     db_path = db_path or LIBC_DB_PATH
     cache_path = cache_path or LIBC_INDEX_CACHE
@@ -209,13 +235,13 @@ def build_index_cache_with_rust(db_path=None, cache_path=None, emit=None):
     emit(f"  Versions: {stdout_number(len(index['by_version']))}")
     emit(f"  Symbol indices: {stdout_number(sum(len(v) for v in index['by_symbol_suffix'].values()))}")
 
-    try:
-        with open(cache_path, 'w') as f:
-            json.dump(index, f)
+    if _write_index_cache(cache_path, index):
         emit("")
         emit(f"{stdout_ok('Cache saved to:')} {stdout_path(cache_path)}")
-    except OSError as e:
-        log.warning(f"索引缓存写入失败，将使用内存索引继续: {e}")
+        set_data(entriesCount=len(index.get('entries', [])), cachePath=cache_path, persisted=True)
+        effect('index_cache_written', cache_path)
+    else:
+        set_data(entriesCount=len(index.get('entries', [])), cachePath=cache_path, persisted=False)
     return index
 
 def build_index_cache(db_path=None, cache_path=None, emit=None):
@@ -302,13 +328,13 @@ def build_index_cache(db_path=None, cache_path=None, emit=None):
     emit(f"  Versions: {stdout_number(len(index['by_version']))}")
     emit(f"  Symbol indices: {stdout_number(sum(len(v) for v in index['by_symbol_suffix'].values()))}")
 
-    try:
-        with open(cache_path, 'w') as f:
-            json.dump(index, f)
+    if _write_index_cache(cache_path, index):
         emit("")
         emit(f"{stdout_ok('Cache saved to:')} {stdout_path(cache_path)}")
-    except OSError as e:
-        log.warning(f"索引缓存写入失败，将使用内存索引继续: {e}")
+        set_data(entriesCount=len(index.get('entries', [])), cachePath=cache_path, persisted=True)
+        effect('index_cache_written', cache_path)
+    else:
+        set_data(entriesCount=len(index.get('entries', [])), cachePath=cache_path, persisted=False)
     return index
 
 def rebuild_index_cache(force=False, quiet=False):
@@ -342,6 +368,7 @@ def ensure_index_cache():
 
     index = rebuild_index_cache(force=True, quiet=True)
     if not index_cache_is_compatible(index):
+        diagnose("INDEX_UNAVAILABLE", "索引缓存不可用", severity="error")
         log.failure("索引缓存构建失败")
         return None
 

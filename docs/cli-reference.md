@@ -2,7 +2,7 @@
 
 [Docs index](README.md) · [English README](../README.md) · [中文 README](../README_CN.md)
 
-`libc_tool` is invoked through three equivalent entry points: `libc-tool <command>`, `python3 -m libctool <command>`, and `./bin/libc_tool <command>`. All use `build_cli_parser()` in `libctool/cli.py`; running with no arguments prints the top-level help.
+`libc_tool` is invoked through three equivalent entry points: `libc-tool <command>`, `python3 -m libctool <command>`, and `./bin/libc_tool <command>`. All use `build_cli_parser()` in `libctool/cli.py`; running with no arguments prints the top-level help unless `--json`/`--agent`/`LIBC_TOOL_AGENT=1` requests capabilities.
 
 The command token is resolved before `argparse`: an exact command name is used as is, an exact alias is expanded, any prefix matching exactly one command is accepted (`pat`, `cle`, `cor`), and a prefix matching several commands prints the matches and exits 1. Aliases are exact tokens and are never prefix-matched; only the first argument is resolved.
 
@@ -22,7 +22,9 @@ These flags are attached to different subcommands as listed below. Dependency fl
 | --- | --- | --- | --- |
 | candidate | `--all-variants` | off | Show every libc sub-version instead of grouping variants by family. |
 | candidate | `--candidate-limit N` | `20` | Maximum candidates shown/selectable; `0` is unlimited; negative values are rejected. |
-| candidate | `-y`, `--yes` | off | Select the recommended candidate automatically, confirm later prompts, and reduce output. |
+| candidate | `-y`, `--yes` | off | Select the recommended first candidate automatically, confirm later prompts, and reduce output; does not expand Docker deletion scope. |
+| selection | `--candidate-index N` | none | Zero-based candidate index for `download` (ELF input), `patch`, and `docker`; rejected with `-y`, `--dir`, `--libc`, `--prefer-local`, or destructive modes. |
+| machine | `--agent`, `--json` | off | Non-interactive machine mode; `--json` emits one JSON envelope on stdout. `LIBC_TOOL_AGENT=1` selects agent mode. |
 | dependency | `--extra-needed SONAME` | none | Additional shared-library soname to check and complete. |
 | dependency | `--extra-package PACKAGE` | none | Additional Debian/Ubuntu package to download. |
 | dependency | `--package-hint SONAME=PACKAGE` | none | Soname-to-package mapping, for example `libssl.so.1.1=libssl1.1`. |
@@ -110,11 +112,12 @@ Generate or start a Docker deployment for an ELF, or manage resources previously
 | `--no-build` | off | Start without asking `docker compose` to rebuild the image. |
 | `--down` | off | Stop the environment for the ELF and delete the generated deploy directory. |
 | `--destroy` | off | Also remove images; without an ELF/`--deploy-dir`, select from managed resources. |
+| `--all` | off | Only with `--destroy -y`; destroys all managed resources explicitly. |
 | Source arguments | see above | Optional glibc source tree. |
 | Dependency arguments | see above | Extra sonames, packages, and hints. |
 | Candidate arguments | see above | Used when a libc must be matched. |
 
-`--down` cannot be combined with `--destroy`, `--generate-only`, or `--no-build`; `--destroy` also cannot be combined with `--generate-only` or `--no-build`. Without an ELF or `--deploy-dir`, `--destroy` offers managed resources interactively; `-y` selects all.
+`--down` cannot be combined with `--destroy`, `--generate-only`, or `--no-build`; `--destroy` also cannot be combined with `--generate-only` or `--no-build`. Without an ELF or `--deploy-dir`, `--destroy` offers managed resources interactively. `--destroy -y` without `--all` is rejected; `--destroy --all -y` explicitly destroys all managed resources.
 
 Writes the deployment directory (`bundle/challenge`, `bundle/runtime`, `Dockerfile`, `docker-compose.yaml`, `debug.gdb`, `debug.sh`, `flag`, deploy marker) and copies the challenge and runtime into the bundle; the target ELF is not patched. Unless `--generate-only` is set, runs `docker compose up -d`. `--down` stops the container and deletes the generated directory; `--destroy` also removes images. Requires `docker compose`, and pwntools unless using `--dir`, a successful `--prefer-local` lookup, or `--down`/`--destroy`.
 
@@ -140,7 +143,7 @@ Run environment self-checks, including network probes.
 | --- | --- | --- |
 | none | - | No flags. |
 
-Output: a diagnostic report; exits 1 when a check fails. `LIBC_TOOL_DOCTOR_OFFLINE=1` skips probes and treats them as warnings, so the check can pass offline.
+Output: a diagnostic report; exits 1 when a required check fails. `LIBC_TOOL_DOCTOR_OFFLINE=1` marks network probes `skipped`, non-required, so the check can pass offline; JSON retains the reason in each check detail.
 
 Example: `libc-tool doctor`
 
@@ -178,7 +181,15 @@ Report which native core binary the tool resolves, or warn that the Python fallb
 
 Output: the resolved core path, or a fallback warning. No files are modified and no network access occurs.
 
-Example: `libc-tool core-info`
+Example: `libc-tool core-info` or `libc-tool core-info --json`
+
+## Machine contract and exit codes
+
+Machine responses are one UTF-8 JSON object on stdout, followed by a newline:
+
+`{schemaVersion: 1, kind: "libc_tool.<command>", kindVersion: 1, ok, exitCode, tool: {name, version, core: {mode,path,profile,protocol,reasons}}, data, effects, diagnostics}`
+
+`capabilities` returns `data.schemaVersion` and `data.commands` with each command's aliases, options (`flags`, `required`, `choices`), and positionals; it does not probe network, database, Docker, or native core. `diagnostics` is a list of `{code, severity, message, suggestions}`; `effects` is a list of `{type, target}` with types such as `file_replaced`, `dir_created`, `dir_removed`, `file_removed`, and `index_cache_written`. Exit codes: 0 success; 1 execution failure; 2 missing decision/usage; 130 interrupted or active cancellation. In non-interactive mode, ambiguous libc selection reports `SELECTION_REQUIRED`; a port conflict reports `PORT_REQUIRED`; a missing Docker target reports `TARGET_REQUIRED`. Only a unique exact SHA1 candidate or an explicit index/`-y` is automatic.
 
 ## Effect matrix
 

@@ -23,9 +23,15 @@ jobs:
       - name: Build native core (C++23 modules)
         working-directory: cpp
         run: mcpp build --release
+      - name: Native core protocol tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          LIBC_TOOL_REQUIRE_CORE: '1'
+        run: python3 -m unittest discover -s tests -p 'test_core_protocol.py' -v
       - name: Python syntax and unit tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
+          LIBC_TOOL_REQUIRE_CORE: '1'
         run: |
           python3 -m compileall -q libctool bin/libc_tool
           python3 -m unittest discover -s tests -p 'test_*.py' -v

@@ -142,6 +142,16 @@ python3 -m libctool <command>
 
 ## Quick Start
 
+```sh
+libc-tool capabilities --json
+libc-tool find ./chall
+libc-tool find ./chall --json
+libc-tool patch ./chall --candidate-index 0
+libc-tool restore ./chall
+```
+
+`--json` and `--agent` produce one machine-readable envelope on stdout and never prompt; ordinary terminals retain interactive selection. `-y` only selects the recommended candidate and confirms later prompts; it does not authorize deleting every Docker resource—use `docker --destroy --all -y` explicitly.
+
 Match a binary against the local database:
 
 ```bash
@@ -248,7 +258,7 @@ tests/                  unit tests, docker smoke test, container matrix
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m unittest discover -s tests -p "test_*.py" -v -p 'test_*.py'
 bash tests/docker_smoke/run_smoke.sh
 ```
 
@@ -276,9 +286,15 @@ and register it in `libctool/cli.py:build_cli_parser`.
 
 ## Testing
 
+```sh
+python3 -m compileall -q libctool bin/libc_tool
+python3 -m unittest discover -s tests -p "test_*.py" -v
+python3 tools/sync_templates.py --check
+```
+
 | Suite | Command | Scope |
 |---|---|---|
-| Unit tests | `python3 -m unittest discover -s tests -p 'test_*.py'` | parsing, cache, matching, patch manifests, dbsync, templates |
+| Unit tests | `python3 -m unittest discover -s tests -p "test_*.py" -v -p 'test_*.py'` | parsing, cache, matching, patch manifests, dbsync, templates |
 | Docker smoke | `bash tests/docker_smoke/run_smoke.sh` | builds a minimal ELF, extracts host libc, verifies `--generate-only` and `--gdbserver` output |
 | Container matrix | `bash tests/container/run_matrix.sh` | runs the installer in real distributions and verifies the result |
 

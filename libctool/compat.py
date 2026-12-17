@@ -4,9 +4,46 @@ The original single-file script did ``from pwn import *`` and relied on module
 globals.  Keeping that indirection in one place lets every other module import
 an explicit name, and lets the tool run without pwntools installed.
 """
+import os
 import sys
 
 PWN_IMPORT_ERROR = None
+
+_ORIGINAL_STDOUT = sys.stdout
+_IMPORT_STDOUT_DUP = None
+_IMPORT_STDOUT_REDIRECTED = False
+
+
+def _machine_import_requested():
+    if os.environ.get('LIBC_TOOL_AGENT') == '1':
+        return True
+    argv = list(getattr(sys, 'argv', ())[1:])
+    for token in argv:
+        if token == '--':
+            break
+        if token in ('--agent', '--json'):
+            return True
+    return False
+
+
+def _redirect_import_stdout():
+    global _IMPORT_STDOUT_DUP, _IMPORT_STDOUT_REDIRECTED
+    if _IMPORT_STDOUT_REDIRECTED:
+        return
+    try:
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+        if stdout_fd != stderr_fd:
+            _IMPORT_STDOUT_DUP = os.dup(stdout_fd)
+            os.dup2(stderr_fd, stdout_fd)
+    except Exception:
+        pass
+    sys.stdout = sys.stderr
+    _IMPORT_STDOUT_REDIRECTED = True
+
+
+def restore_import_stdout():
+    pass
 
 try:
     from pwn import (
@@ -95,6 +132,45 @@ except Exception as _import_error:  # pwntools is optional
 
     class BytesIO(__import__('io').BytesIO):
         pass
+
+
+class _LogProxy:
+    def __init__(self, target):
+        self._target = target
+
+    def _record(self, level, args):
+        try:
+            from .core.report import current_report
+            report = current_report()
+            if report is None:
+                return
+            message = ' '.join(str(item) for item in args) if args else ''
+            if not message:
+                return
+            lowered = message.lower()
+            if level in ('warning', 'warn', 'failure', 'error', 'critical'):
+                # Avoid duplicating a specific diagnostic with the same text.
+                if report.has_diagnostic(contains=message):
+                    return
+                severity = 'warning' if level in ('warning', 'warn') else 'error'
+                report.diagnose('COMMAND_FAILED', message, severity=severity)
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        attr = getattr(self._target, name)
+        if name in ('warning', 'warn', 'failure', 'error', 'critical'):
+            def wrapped(*args, **kwargs):
+                self._record(name, args)
+                return attr(*args, **kwargs)
+            return wrapped
+        return attr
+
+
+try:
+    log = _LogProxy(log)
+except Exception:
+    pass
 
 
 __all__ = [

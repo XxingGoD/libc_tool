@@ -49,6 +49,25 @@ def validate_candidate_limit(args, parser):
     if candidate_limit is not None and candidate_limit < 0:
         parser.error('--candidate-limit 必须大于等于 0')
 
+
+def validate_selection(args, parser):
+    """Validate --candidate-index and mutually exclusive automatic selection."""
+    index = getattr(args, 'candidate_index', None)
+    if index is None:
+        return
+    if index < 0:
+        parser.error('--candidate-index 必须大于等于 0')
+    if getattr(args, 'yes', False):
+        parser.error('--candidate-index 不能与 -y/--yes 同时使用')
+    if getattr(args, 'dir', None) or getattr(args, 'libc', None):
+        parser.error('--candidate-index 不能与 --dir/--libc 同时使用')
+    if getattr(args, 'prefer_local', False):
+        parser.error('--candidate-index 不能与 --prefer-local 同时使用')
+    if getattr(args, 'down', False) or getattr(args, 'destroy', False):
+        parser.error('--candidate-index 不能与 --down/--destroy 同时使用')
+    if getattr(args, 'command', None) == 'download' and getattr(args, 'src_dir', None):
+        parser.error('--candidate-index 不能与 --src-dir 查询模式同时使用')
+
 def require_existing_file(path, description):
     file_path = os.path.abspath(path)
     if not os.path.exists(file_path):

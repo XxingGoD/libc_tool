@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import threading
 
+from dataclasses import dataclass
 from ..compat import log
+from .report import current_report, diagnose
 from .paths import (
     ELF_FAST_INFO_CACHE,
     FILE_ANALYSIS_CACHE,
@@ -45,10 +47,51 @@ def readelf_env():
     env["LANG"] = "C"
     return env
 
-def run_rust_core(args, input_text, timeout=10):
+@dataclass
+class CoreInvocation:
+    ok: bool
+    stdout: str
+    path: str
+    protocol: int
+    reason: str
+    returncode: int
+    elapsed_ms: int
+
+
+_PROTOCOL_CACHE = {}
+
+
+def _protocol_version_for(core_path):
+    if core_path in _PROTOCOL_CACHE:
+        return _PROTOCOL_CACHE[core_path]
+    result = subprocess.run(
+        [core_path, '--protocol-version'],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        env=readelf_env(),
+    )
+    protocol = None
+    if result.returncode == 0:
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get('kind') == 'libc_tool_core.protocol' and payload.get('schemaVersion') == 1:
+            protocol = 1
+    _PROTOCOL_CACHE[core_path] = protocol
+    return protocol
+
+
+def run_native_core(args, input_text, timeout=10):
+    import time
+    started = time.monotonic()
     core_path = find_rust_core_binary()
     if not core_path:
-        return None
+        return CoreInvocation(False, '', '', None, 'missing', -1, 0)
+    protocol = _protocol_version_for(core_path)
+    if protocol != 1:
+        return CoreInvocation(False, '', core_path, protocol, 'protocol_unavailable', -1, int((time.monotonic() - started) * 1000))
     try:
         result = subprocess.run(
             [core_path] + list(args),
@@ -58,14 +101,35 @@ def run_rust_core(args, input_text, timeout=10):
             timeout=timeout,
             env=readelf_env(),
         )
-    except Exception as e:
-        log.debug(f"原生 core 执行失败: {e}")
-        return None
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or '').strip()
-        log.debug(f"原生 core 返回失败: {detail}")
-        return None
-    return result.stdout
+    except subprocess.TimeoutExpired:
+        return CoreInvocation(False, '', core_path, protocol, 'timeout', -1, int((time.monotonic() - started) * 1000))
+    except OSError:
+        return CoreInvocation(False, '', core_path, protocol, 'spawn_failed', -1, int((time.monotonic() - started) * 1000))
+    except Exception:
+        return CoreInvocation(False, '', core_path, protocol, 'spawn_failed', -1, int((time.monotonic() - started) * 1000))
+    return CoreInvocation(
+        result.returncode == 0,
+        result.stdout or '',
+        core_path,
+        protocol,
+        'ok' if result.returncode == 0 else 'nonzero',
+        result.returncode,
+        int((time.monotonic() - started) * 1000),
+    )
+
+
+def run_rust_core(args, input_text, timeout=10):
+    invocation = run_native_core(args, input_text, timeout=timeout)
+    if invocation.ok:
+        return invocation.stdout
+    if invocation.reason != 'missing':
+        diagnose(
+            'CORE_FALLBACK',
+            f'原生 core 不可用: {invocation.reason}',
+            severity='warning',
+            suggestions=('继续使用纯 Python 回退',),
+        )
+    return None
 
 def find_rust_core_binary():
     candidates = []
@@ -96,9 +160,36 @@ def find_rust_core_binary():
     if path_candidate:
         candidates.append(path_candidate)
     for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
+        if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            continue
+        if candidate.endswith('libc_tool_core') and not _core_executable(candidate):
+            continue
+        return candidate
     return None
+
+
+def _core_executable(path):
+    try:
+        with open(path, 'rb') as handle:
+            magic = handle.read(4)
+        if magic != b'\x7fELF':
+            return True
+        result = subprocess.run([path, '--protocol-version'], capture_output=True, text=True, timeout=2)
+        return result.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def core_profile_for_path(core_path):
+    if not core_path:
+        return 'unknown'
+    build_dir = os.path.dirname(os.path.dirname(os.path.dirname(core_path)))
+    try:
+        with open(os.path.join(build_dir, 'result.json'), 'r', encoding='utf-8') as handle:
+            profile = str((json.load(handle).get('data') or {}).get('configuration', {}).get('profile', '') or '')
+        return profile or 'unknown'
+    except (OSError, ValueError, AttributeError):
+        return 'unknown'
 
 
 def _mcpp_release_first(core_path):

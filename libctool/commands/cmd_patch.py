@@ -15,6 +15,7 @@ from ..core.patch import (
     patch_elf_with_runtime_dir,
 )
 from ..core.runtime import get_download_target_dir
+from ..core.report import effect, set_data
 from ..ui.args import (
     cli_auto_yes,
     ensure_pwntools_loaded,
@@ -24,12 +25,14 @@ from ..ui.args import (
     require_existing_elf,
     require_existing_file,
     validate_candidate_limit,
+    validate_selection,
 )
 from ..ui.libc_select import choose_libc_candidate_for_elf
 
 
 def run_patch_command(args, parser):
     validate_candidate_limit(args, parser)
+    validate_selection(args, parser)
     extra_needed, extra_packages, package_hints = normalize_cli_dependency_options(args, parser)
     target_elf = require_existing_elf(args.elf, '目标 ELF ')
     quiet_yes = cli_auto_yes(args)
@@ -56,6 +59,8 @@ def run_patch_command(args, parser):
         except RuntimeError as e:
             log.failure(str(e))
             sys.exit(1)
+        set_data(plan=plan, manifestPath=plan.get('manifest_path'))
+        effect('file_replaced', target_elf)
         log_patch_completion(target_elf, plan, verbose=not quiet_yes)
         return
 
@@ -87,6 +92,8 @@ def run_patch_command(args, parser):
             except RuntimeError as e:
                 log.failure(str(e))
                 sys.exit(1)
+            set_data(plan=plan, manifestPath=plan.get('manifest_path'))
+            effect('file_replaced', target_elf)
             log_patch_completion(target_elf, plan, verbose=not quiet_yes)
             return
         if not quiet_yes:
@@ -99,8 +106,6 @@ def run_patch_command(args, parser):
             log.info("检测到 ELF 文件，开始查找匹配的 libc...")
         with quiet_cli_progress(quiet_yes):
             libc_candidate = choose_libc_candidate_for_elf(target_elf, args)
-        if not libc_candidate:
-            return
         libc_path = libc_candidate.get('path')
 
     target_dir = os.path.abspath(args.output_dir) if args.output_dir else get_download_target_dir(libc_path, target_elf)

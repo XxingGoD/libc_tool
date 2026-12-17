@@ -297,6 +297,30 @@ def iter_deb_package_urls(package_names, distro, release, arch, package_version=
         ]
         core_output = run_rust_core(core_args, index_text, timeout=10)
         if core_output is not None:
+            valid_core_output = True
+            parsed_lines = []
+            for output_line in core_output.splitlines():
+                stripped = output_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed_candidate = json.loads(stripped)
+                except ValueError:
+                    valid_core_output = False
+                    break
+                if not isinstance(parsed_candidate, dict):
+                    valid_core_output = False
+                    break
+                if any(field in parsed_candidate and parsed_candidate[field] is not None and not isinstance(parsed_candidate[field], str) for field in ('package_url', 'package_name', 'package_version', 'package_arch', 'package_size')):
+                    valid_core_output = False
+                    break
+                parsed_lines.append(stripped)
+            if not valid_core_output:
+                diagnose('CORE_FALLBACK', '原生 core 包索引输出无效，回退 control-entry 解析', severity='warning')
+                core_output = None
+            else:
+                core_output = '\n'.join(parsed_lines)
+        if core_output is not None:
             for output_line in core_output.splitlines():
                 output_line = output_line.strip()
                 if not output_line:

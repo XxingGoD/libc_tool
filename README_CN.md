@@ -133,6 +133,16 @@ python3 -m libctool <command>
 
 ## 快速开始
 
+```sh
+libc-tool capabilities --json
+libc-tool find ./chall
+libc-tool find ./chall --json
+libc-tool patch ./chall --candidate-index 0
+libc-tool restore ./chall
+```
+
+`--json` 和 `--agent` 在 stdout 输出单个机器 JSON envelope 且禁止交互；普通终端仍可交互选择。`-y` 只自动选择推荐候选并确认后续提示，不会授权批量删除 Docker 资源；批量销毁必须显式使用 `docker --destroy --all -y`。
+
 用本地数据库匹配一个二进制：
 
 ```bash

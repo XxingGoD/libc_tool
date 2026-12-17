@@ -14,6 +14,12 @@ from ..core.output import stdout_style
 _PROMPT_TOOLKIT_UNAVAILABLE = object()
 
 def prompt_input(message, marker='> '):
+    try:
+        from ..core.report import can_prompt
+        if not can_prompt():
+            raise EOFError
+    except ImportError:
+        pass
     if message:
         if not message.endswith('\n'):
             message += '\n'
@@ -26,6 +32,12 @@ def prompt_input(message, marker='> '):
     return line.rstrip('\r\n')
 
 def prompt_toolkit_selector_available():
+    try:
+        from ..core.report import can_prompt
+        if not can_prompt():
+            return False
+    except ImportError:
+        pass
     if os.environ.get('LIBC_TOOL_DISABLE_TUI') == '1':
         return False
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -34,8 +46,23 @@ def prompt_toolkit_selector_available():
         return False
     return importlib.util.find_spec('prompt_toolkit') is not None
 
+def clean_ui_text(value):
+    """Remove terminal control characters before width calculations."""
+    text = str(value or '')
+    text = ''.join(ch for ch in text if ch in '\t\n' or ord(ch) >= 32)
+    return text.replace('\n', ' ').replace('\t', ' ').strip()
+
+
+def display_columns(value):
+    try:
+        from prompt_toolkit.utils import get_cwidth
+        return sum(get_cwidth(ch) for ch in str(value or ''))
+    except Exception:
+        return len(str(value or ''))
+
+
 def truncate_ui_text(text, max_length=96):
-    text = str(text or '').replace('\n', ' ').strip()
+    text = clean_ui_text(text)
     if len(text) <= max_length:
         return text
     if max_length <= 3:
@@ -115,10 +142,58 @@ def try_prompt_toolkit_selector(
         'selected_indices': {0} if multi else set(),
     }
     max_visible_items = 10
+    compact_mode = bool(entries and 'compact_label' in entries[0])
+
+    def _terminal_size():
+        try:
+            size = os.get_terminal_size(sys.stdout.fileno())
+            return max(1, size.columns), max(1, size.lines)
+        except Exception:
+            return 80, 24
 
     def render_text():
         selected_index = state['selected_index']
         selected_entry = entries[selected_index]
+        columns, rows = _terminal_size()
+        if compact_mode:
+            visible_limit = max(1, min(10, max(1, rows - 8)))
+            start, end = selector_window_bounds(len(entries), selected_index, visible_limit)
+            header = clean_ui_text(f"选择 libc  {selected_index}/{len(entries)}")
+            lines = [tui_style(header, fg=183, bold=True)]
+            if context_lines:
+                line_budget = max(1, rows - 1 - (end - start) - 3)
+                for context_line in context_lines[:line_budget]:
+                    lines.append(render_tui_text_line(context_line, indent=""))
+            if start > 0:
+                lines.append(tui_style("  ...", dim=True))
+            for index in range(start, end):
+                item = entries[index]
+                selected = index == selected_index
+                recommendation = "推荐" if index == 0 else ""
+                if columns < 80:
+                    label = (item.get('compact_label') or item.get('name') or '').strip()
+                    line_text = f"{index} {recommendation} {label}".strip()
+                else:
+                    label = clean_ui_text(item.get('name') or '')
+                    version = clean_ui_text(item.get('glibc_ver') or 'unknown')
+                    arch = clean_ui_text(item.get('arch') or '')
+                    score = clean_ui_text(item.get('score', ''))
+                    variants = item.get('variants', 1)
+                    line_text = f"{index} {recommendation:<4} {label}  {version}  {arch}  {score}  {variants}"
+                prefix = ">" if selected else " "
+                if selected:
+                    line = tui_style(f"{prefix} {line_text}", fg=255, bold=True, reverse=True)
+                else:
+                    line = f"{prefix} {line_text}"
+                lines.append(line)
+            if end < len(entries):
+                lines.append(tui_style("  ...", dim=True))
+            detail = selected_entry.get('detail_lines', ())
+            available = max(0, rows - len(lines) - 2)
+            lines.append(tui_style("↑/↓ 选择  Enter 确认  q 取消", dim=True))
+            for detail_line in detail[:available]:
+                lines.append(render_tui_text_line(detail_line))
+            return ANSI("\n".join(lines))
         start, end = selector_window_bounds(len(entries), selected_index, max_visible_items)
         lines = [
             tui_style(title, fg=183, bold=True),
@@ -234,6 +309,9 @@ def try_prompt_toolkit_selector(
         event.app.exit()
 
     try:
+        columns, rows = _terminal_size()
+        if compact_mode and (columns < 40 or rows < 8):
+            return _PROMPT_TOOLKIT_UNAVAILABLE
         app = Application(
             layout=Layout(body, focused_element=body),
             key_bindings=kb,

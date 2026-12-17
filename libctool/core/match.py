@@ -22,6 +22,7 @@ from .index import (
     ensure_index_cache,
     get_entry_by_id,
 )
+from .report import diagnose
 from .output import (
     stderr_choice,
     stderr_hash,
@@ -122,7 +123,7 @@ def find_by_build_id_cached(target_build_id, index):
         }, entry))
     return matches
 
-def find_by_version_cached(version_info, index, target_arch):
+def find_by_version_cached(version_info, index, target_arch, quiet=False):
     """Version-based lookup using cached index - no filesystem scan needed"""
     profile = extract_target_profile(version_info)
     target_glibc = profile['target_glibc']
@@ -132,13 +133,6 @@ def find_by_version_cached(version_info, index, target_arch):
     if profile['distro_source']:
         distro_display += f" ({profile['distro_source']})"
 
-    log.info(
-        f"目标 GLIBC: {stderr_version(target_glibc or 'unknown')}, "
-        f"目标发行版: {stderr_version(distro_display)}, "
-        f"目标架构: {stderr_name(target_arch)}"
-    )
-    if profile['distro_warning']:
-        log.warning(profile['distro_warning'])
 
     candidate_ids = set()
     if target_glibc:
@@ -257,7 +251,7 @@ def find_by_version_cached(version_info, index, target_arch):
                 'arch_score': preferred_arch_package_score(name, target_arch),
             }, entry))
 
-    if rejected_too_old:
+    if rejected_too_old and not quiet:
         log.info(
             f"已排除 {stderr_number(rejected_too_old)} 个低于 GLIBC "
             f"{stderr_version(required_min)} 下限的候选"
@@ -350,9 +344,12 @@ def auto_find_libc(elf_path, candidate_limit=20, group_variants=True, quiet=Fals
     file_sha1 = sha1_of_file(elf_path)
     sha1_matches = find_by_sha1(file_sha1, index)
     if sha1_matches:
+        if len(sha1_matches) == 1:
+            sha1_matches[0]['unique_sha1'] = True
+        visible_sha1 = truncate_candidates(sha1_matches, candidate_limit)
         if not quiet:
             log.success(f"SHA1 精确匹配: {stderr_name(sha1_matches[0]['name'])}")
-        return sha1_matches
+        return visible_sha1
 
     # Strategy 2: Build ID match via cache
     all_matches = []
@@ -388,12 +385,14 @@ def auto_find_libc(elf_path, candidate_limit=20, group_variants=True, quiet=Fals
         for v in sorted(versions):
             log.info(f"  - {stderr_version(v)}")
 
-    ver_matches = find_by_version_cached(versions, index, arch)
+    ver_matches = find_by_version_cached(versions, index, arch, quiet=quiet)
     if ver_matches:
         all_matches.extend(ver_matches)
 
     if not all_matches:
-        log.failure("未找到匹配的 libc")
+        diagnose('NO_MATCH', '未找到匹配的 libc', severity='error')
+        if not quiet:
+            log.failure("未找到匹配的 libc")
         return []
 
     unique_matches = merge_duplicate_matches(all_matches)

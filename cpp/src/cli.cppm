@@ -15,7 +15,8 @@ constexpr std::string_view kUsage =
     "  libc_tool_core extract-abi-tokens [PREFIX...]\n"
     "  libc_tool_core filter-package-urls <repo_root> <arch> <package_csv> [package_version] [package_filename]\n"
     "  libc_tool_core inspect-elf <path>\n"
-    "  libc_tool_core build-index <db_path> <schema_version> <common_symbol_csv>";
+    "  libc_tool_core build-index <db_path> <schema_version> <common_symbol_csv>\n"
+    "  libc_tool_core --protocol-version";
 
 int usage() {
     std::println(std::cerr, "{}", kUsage);
@@ -114,6 +115,11 @@ int build_index_command(const std::vector<std::string>& args) {
 
 int run(std::span<const std::string> argv) {
     if (argv.empty()) return usage();
+    if (argv[0] == "--protocol-version") {
+        if (argv.size() != 1) return usage();
+        std::println("{{\"kind\":\"libc_tool_core.protocol\",\"schemaVersion\":1}}");
+        return 0;
+    }
     const std::string& command = argv[0];
     std::vector<std::string> args(argv.begin(), argv.end());
 
