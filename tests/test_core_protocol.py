@@ -62,7 +62,7 @@ class CoreProtocolTest(unittest.TestCase):
     def test_four_data_commands_and_usage(self):
         core_path = self._core()
         abi = subprocess.run(
-            [core_path, 'extract-abi-tokens', 'GLIBC'],
+            [core_path, 'extract-abi-tokens', 'GLIBC_'],
             input='GLIBC_2.31\n',
             text=True,
             capture_output=True,
